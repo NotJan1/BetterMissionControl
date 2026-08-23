@@ -807,6 +807,30 @@ enum SelfTest {
             exit(0)
         }
 
+        // Does capturing actually stop when the overview closes? If the
+        // refresh loop outlives the panel, macOS keeps the screen-recording
+        // indicator lit for as long as the app is running.
+        if mode == "capture" {
+            let controller = OverlayController()
+            let model = controller.debugModel
+
+            log("idle before opening: refreshCount=\(model.refreshCount)")
+            controller.show()
+            try? await Task.sleep(for: .seconds(3))
+            let whileOpen = model.refreshCount
+            log("while overview open:  refreshCount=\(whileOpen)")
+
+            controller.hide()
+            try? await Task.sleep(for: .seconds(4))
+            let afterClose = model.refreshCount
+            log("4s after closing:     refreshCount=\(afterClose)")
+
+            log(afterClose == whileOpen
+                ? "RESULT: capture stops with the overview (\(afterClose - whileOpen) cycles after closing)"
+                : "RESULT: STILL CAPTURING after close — \(afterClose - whileOpen) cycles in 4s")
+            exit(0)
+        }
+
         guard mode != "list" else { exit(0) }
 
         guard let targetApp else {

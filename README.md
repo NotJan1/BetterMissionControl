@@ -310,6 +310,21 @@ deliberately out too — Settings guides you through doing it by hand instead.
 Release signing (`codesign` with a Developer ID + `notarytool`) isn't wired up
 either — it needs an Apple Developer Program membership and full Xcode.
 
+## Screen recording and the macOS indicator
+
+The app captures **only while the overview is open**. Opening it starts a 1Hz
+refresh; closing it cancels that, and nothing captures again until you next
+summon it. There is no persistent `SCStream` — every capture is a one-shot
+`SCScreenshotManager` call. So macOS's purple screen-recording indicator lights
+while the overview is up and goes out shortly after you dismiss it.
+
+If you see the indicator lit *constantly*, it isn't this app. Click it, or open
+Control Center, to see which app is responsible — several utilities poll window
+thumbnails continuously in the background, which keeps it on permanently.
+
+`BMC_SELFTEST=capture` verifies the above: it counts refresh cycles while the
+overview is open and again after closing it.
+
 ## Testing
 
 There's no Xcode and therefore no test target, so `SelfTest` drives the real
