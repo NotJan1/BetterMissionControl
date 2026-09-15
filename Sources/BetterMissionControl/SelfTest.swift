@@ -144,7 +144,7 @@ enum SelfTest {
 
             // A grid would have snapped to a column; a free canvas should not.
             if let after {
-                let automatic = OverlayLayout.automaticCenters(count: model.windows.count, in: size)
+                let automatic = OverlayLayout.automaticCenters(for: model.windows, metrics: model.metrics, in: size)
                 let snapped = automatic.contains { abs($0.x - after.x) < 0.001 && abs($0.y - after.y) < 0.001 }
                 log(snapped ? "RESULT: SNAPPED to a grid slot" : "RESULT: free position (no grid snap)")
             }
@@ -179,15 +179,15 @@ enum SelfTest {
             let model = controller.debugModel
             let size = model.overlaySize
             let scale = WindowEnumerator.screenUnderCursor().backingScaleFactor
-            let cell = model.cellSize(in: size)
+            let metrics = model.metrics
             log("overlay=\(Int(size.width))x\(Int(size.height)) backingScale=\(scale) windows=\(model.windows.count)")
-            log("grid cell=\(Int(cell.width))x\(Int(cell.height)) points")
+            log(String(format: "tile scale=%.3f icon=%.0fpt", metrics.scale, metrics.iconSize))
 
             for window in model.windows {
                 guard let image = window.thumbnail else {
                     log("  '\(window.appName)' NO THUMBNAIL"); continue
                 }
-                let drawn = window.thumbnailSize(in: cell)
+                let drawn = window.thumbnailSize(with: metrics)
                 // A tile that ignores the window's proportions is the bug that
                 // stretched tiles to full screen height.
                 let drawnAspect = drawn.width / max(drawn.height, 1)
@@ -389,14 +389,14 @@ enum SelfTest {
 
             guard let snap = try? await WindowEnumerator.snapshot() else { exit(1) }
             let scale = WindowEnumerator.screenUnderCursor().backingScaleFactor
-            let cell = OverlayLayout.cellSize(count: snap.windows.count, in: WindowEnumerator.screenUnderCursor().frame.size)
+            let metrics = OverlayLayout.metrics(for: snap.windows, in: WindowEnumerator.screenUnderCursor().frame.size)
             log("windows=\(snap.windows.count) backingScale=\(scale)")
 
             await time("capture ALL thumbnails (concurrent)") {
                 await withTaskGroup(of: Void.self) { group in
                     for window in snap.windows {
                         guard let source = snap.sourceWindows[window.id] else { continue }
-                        let target = window.thumbnailSize(in: cell)
+                        let target = window.thumbnailSize(with: metrics)
                         group.addTask {
                             _ = await ThumbnailCapturer.capture(source, targetSize: target, backingScale: scale)
                         }
@@ -416,7 +416,7 @@ enum SelfTest {
                 await withTaskGroup(of: Void.self) { group in
                     for window in s.windows {
                         guard let source = s.sourceWindows[window.id] else { continue }
-                        let target = window.thumbnailSize(in: cell)
+                        let target = window.thumbnailSize(with: metrics)
                         group.addTask {
                             _ = await ThumbnailCapturer.capture(source, targetSize: target, backingScale: scale)
                         }
@@ -451,7 +451,7 @@ enum SelfTest {
                 )
                 // Clamping legitimately stops the tile at the edges.
                 let clamped = OverlayLayout.clampCenter(
-                    expected, tile: target.tileSize(in: model.cellSize(in: size)), in: size
+                    expected, tile: target.tileSize(with: model.metrics), in: size
                 )
                 let error = max(abs(actual.x - clamped.x), abs(actual.y - clamped.y)) * size.width
                 worstError = max(worstError, error)
@@ -489,7 +489,7 @@ enum SelfTest {
             }
 
             let size = model.overlaySize
-            let cell = model.cellSize(in: size)
+            let metrics = model.metrics
             log("overlayOrigin=\(describe(model.overlayOrigin)) revealed=\(model.isRevealed)")
             for window in model.windows.prefix(4) {
                 let source = model.sourceCenter(for: window)
@@ -498,7 +498,7 @@ enum SelfTest {
                     y: window.frame.midY - model.overlayOrigin.y
                 )
                 let matches = abs(source.x - expected.x) < 0.5 && abs(source.y - expected.y) < 0.5
-                let scale = model.sourceScale(for: window, tile: window.tileSize(in: cell))
+                let scale = model.sourceScale(for: window, tile: window.tileSize(with: metrics))
                 log(String(
                     format: "  '%@' window=(%.0f,%.0f) start=(%.0f,%.0f) %@ scale=%.2f",
                     window.appName, window.frame.midX, window.frame.midY,
@@ -768,11 +768,11 @@ enum SelfTest {
             try? await Task.sleep(for: .seconds(2))
             let model = controller.debugModel
             let size = model.overlaySize
-            let cell = model.cellSize(in: size)
+            let metrics = model.metrics
 
             func geometry() -> [CGWindowID: (tile: CGSize, live: CGRect)] {
                 var out: [CGWindowID: (CGSize, CGRect)] = [:]
-                for w in model.windows { out[w.id] = (w.tileSize(in: cell), w.frame) }
+                for w in model.windows { out[w.id] = (w.tileSize(with: metrics), w.frame) }
                 return out
             }
             // The overlay reveals the Dock itself ~620ms after opening, so by
@@ -828,6 +828,86 @@ enum SelfTest {
             log(afterClose == whileOpen
                 ? "RESULT: capture stops with the overview (\(afterClose - whileOpen) cycles after closing)"
                 : "RESULT: STILL CAPTURING after close — \(afterClose - whileOpen) cycles in 4s")
+            exit(0)
+        }
+
+        // Are tiles drawn to one shared scale, and does the automatic
+        // arrangement keep them apart?
+        if mode == "sizes" {
+            let directory = env["BMC_SELFTEST_OUT"] ?? NSTemporaryDirectory()
+            let controller = OverlayController()
+            controller.show()
+            try? await Task.sleep(for: .seconds(2.5))
+            let model = controller.debugModel
+            let size = model.overlaySize
+            let metrics = model.metrics
+            log(String(format: "overlay=%.0fx%.0f windows=%d scale=%.3f icon=%.0fpt",
+                       size.width, size.height, model.windows.count, metrics.scale, metrics.iconSize))
+
+            var offScale = 0
+            for window in model.windows {
+                let thumb = window.thumbnailSize(with: metrics)
+                let ratio = thumb.width / max(window.layoutFrame.width, 1)
+                let floored = thumb.width <= OverlayLayout.minimumThumbnailWidth + 0.5
+                if abs(ratio - metrics.scale) > 0.001 && !floored { offScale += 1 }
+                log(String(format: "  %-28@ window=%4.0fx%-4.0f tile=%4.0fx%-4.0f ratio=%.3f%@",
+                           String(window.displayTitle.prefix(28)) as NSString,
+                           window.layoutFrame.width, window.layoutFrame.height,
+                           thumb.width, thumb.height, ratio, floored ? " (min width)" : ""))
+            }
+            log(offScale == 0 ? "RESULT: every tile at the shared scale" : "RESULT: \(offScale) tile(s) OFF the shared scale")
+            log("worst overlap: \(worstOverlap(model, in: size))")
+            await capture(to: "\(directory)/sizes.png")
+            log("saved \(directory)/sizes.png")
+            exit(0)
+        }
+
+        // Open a new window while the overview is up: does its tile land
+        // clear of the tiles already there?
+        if mode == "arrival" {
+            let directory = env["BMC_SELFTEST_OUT"] ?? NSTemporaryDirectory()
+            let controller = OverlayController()
+            controller.show()
+            try? await Task.sleep(for: .seconds(2.5))
+            let model = controller.debugModel
+            let size = model.overlaySize
+            let known = Set(model.windows.map(\.id))
+            log("before: \(known.count) tiles, worst overlap \(worstOverlap(model, in: size))")
+
+            let folder = env["BMC_SELFTEST_FOLDER"] ?? "/System/Library"
+            NSWorkspace.shared.open(URL(fileURLWithPath: folder))
+            // Finder took focus, so put the overview back in front.
+            try? await Task.sleep(for: .milliseconds(400))
+            NSApp.activate(ignoringOtherApps: true)
+
+            var arrived: ManagedWindow?
+            for _ in 0 ..< 16 {
+                try? await Task.sleep(for: .milliseconds(250))
+                if let found = model.windows.first(where: { !known.contains($0.id) }) {
+                    arrived = found
+                    break
+                }
+            }
+            guard let arrived else { log("FAIL: no new tile appeared"); exit(1) }
+
+            let frame = model.tileFrame(of: arrived, in: size)
+            let area = max(frame.width * frame.height, 1)
+            var worst: (fraction: CGFloat, title: String) = (0, "-")
+            for other in model.windows where other.id != arrived.id {
+                let shared = frame.intersection(model.tileFrame(of: other, in: size))
+                guard !shared.isNull else { continue }
+                let fraction = shared.width * shared.height / area
+                if fraction > worst.fraction { worst = (fraction, other.displayTitle) }
+            }
+            log(String(format: "new tile '%@' at (%.0f,%.0f) %.0fx%.0f",
+                       arrived.displayTitle, frame.midX, frame.midY, frame.width, frame.height))
+            log(String(format: "RESULT: new tile overlaps '%@' by %.1f%% of its area",
+                       worst.title, worst.fraction * 100))
+            await capture(to: "\(directory)/arrival.png")
+            log("saved \(directory)/arrival.png")
+
+            controller.hide()
+            log("closed test window: \(WindowActions.close(arrived))")
             exit(0)
         }
 
@@ -923,6 +1003,26 @@ enum SelfTest {
         }
         CGImageDestinationAddImage(destination, image, nil)
         log(CGImageDestinationFinalize(destination) ? "wrote \(path)" : "capture failed: could not finalize")
+    }
+
+    /// The largest share of any tile covered by another, as text.
+    private static func worstOverlap(_ model: OverviewModel, in size: CGSize) -> String {
+        var worst: (fraction: CGFloat, pair: String) = (0, "none")
+        let windows = model.windows
+        for (i, a) in windows.enumerated() {
+            for b in windows[(i + 1)...] {
+                let fa = model.tileFrame(of: a, in: size)
+                let fb = model.tileFrame(of: b, in: size)
+                let shared = fa.intersection(fb)
+                guard !shared.isNull else { continue }
+                let smaller = max(min(fa.width * fa.height, fb.width * fb.height), 1)
+                let fraction = shared.width * shared.height / smaller
+                if fraction > worst.fraction {
+                    worst = (fraction, "'\(a.displayTitle.prefix(20))' / '\(b.displayTitle.prefix(20))'")
+                }
+            }
+        }
+        return String(format: "%.1f%% ", worst.fraction * 100) + worst.pair
     }
 
     private static func describe(_ point: CGPoint?) -> String {

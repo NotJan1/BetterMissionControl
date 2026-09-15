@@ -97,6 +97,15 @@ Middle-click closes a window without aiming for the red dot. If you run
 something like MiddleClick, a three-finger click becomes a real middle click,
 so a three-finger click on a tile closes it — no special support needed.
 
+Every window is drawn at the same scale, so a big window is a big tile and a
+small window a small one — the way Mission Control shows them. The scale is the
+largest at which everything fits (never more than 70% of real size), and it
+holds for as long as the overview is open, so tiles don't resize as windows
+open and close.
+
+A window that opens while the overview is up lands in the clearest open space
+nearest where it sits on screen, rather than on top of an existing tile.
+
 Tiles aren't constrained to a grid: drag one wherever you want it and that
 exact spot is restored next time. Arrow keys pick the nearest tile in the
 direction you press, so navigation still works however you've arranged things.
@@ -104,8 +113,15 @@ direction you press, so navigation still works however you've arranged things.
 Positions are saved to
 `~/Library/Application Support/BetterMissionControl/layout.json`, normalised to
 a fraction of the screen so a layout still makes sense on a different display
-or after a resolution change. Menu bar icon → **Reset Saved Layout** returns to
-the automatic app-grouped arrangement.
+or after a resolution change. The tile scale is saved with it, so a layout
+reopens at the same tile sizes; it only shrinks if more windows are open than
+it was arranged with, which pulls tiles apart rather than into each other.
+Menu bar icon → **Reset Saved Layout** returns to the automatic app-grouped
+arrangement.
+
+Layouts saved before tiles were drawn to scale aren't read — they were arranged
+around tiles that were all one size, and at true sizes the same positions
+overlap.
 
 ## Settings (⌘,)
 
@@ -256,9 +272,9 @@ app already requires; no extra permission and no driver.
   scale factor.** A fixed cap was what made thumbnails look soft: with only a
   few windows open, tiles are drawn large enough that a capped capture had to
   be upscaled. Sizing from the size a tile is actually drawn at keeps it sharp
-  at any tile size and captures *less* when tiles are small. A window is never
-  drawn beyond its own native size — there'd be no extra detail to show, so
-  stretching it would only look blurry.
+  at any tile size and captures *less* when tiles are small. Tiles are capped
+  at 70% of the window's real size, so a capture is never stretched past the
+  detail it has.
 
 - **The dimmed backdrop is the real desktop**, captured by filtering out every
   window at or above the normal layer. A plain blur would show the windows
@@ -338,7 +354,7 @@ Modes: `list`, `match` (window matching, non-destructive), `close`, `minimize`,
 `key` (Cmd-W through the real key handler), `focus` (does the panel take
 keyboard focus), `drag` and `persist` (free-form positions), `thumbs` (capture
 resolution and tile aspect vs rendered size), `zorder`, `hotkey`, `settings`,
-`settingsui`, `gesture` (swipe recognition), `dock`, `dockframe` (screen area vs the Dock), `reflow` (tiles vs window reflow), `input` (guided: what macOS delivers for F3 and four-finger swipes). Set `BMC_SELFTEST_APP` to pick a target app where a mode needs
+`settingsui`, `gesture` (swipe recognition), `dock`, `dockframe` (screen area vs the Dock), `reflow` (tiles vs window reflow), `sizes` (shared tile scale and overlap), `arrival` (opens a Finder window mid-session and measures where its tile lands), `input` (guided: what macOS delivers for F3 and four-finger swipes). Set `BMC_SELFTEST_APP` to pick a target app where a mode needs
 one.
 
 `screenshot` mode is the useful one for checking appearance — it opens the

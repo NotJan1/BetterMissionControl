@@ -55,19 +55,15 @@ struct ManagedWindow: Identifiable {
         NSRunningApplication(processIdentifier: pid)?.icon
     }
 
-    /// Size a tile's thumbnail is drawn at inside the given cell.
-    func thumbnailSize(in cell: CGSize) -> CGSize {
-        OverlayLayout.thumbnailSize(aspect: aspectRatio, native: layoutFrame.size, in: cell)
-    }
-
-    /// App icon size for this tile.
-    func iconSize(in cell: CGSize) -> CGFloat {
-        OverlayLayout.iconSize(in: cell)
+    /// Size a tile's thumbnail is drawn at — the window's real size at the
+    /// session's shared scale.
+    func thumbnailSize(with metrics: TileMetrics) -> CGSize {
+        OverlayLayout.thumbnailSize(window: layoutFrame.size, aspect: aspectRatio, metrics: metrics)
     }
 
     /// Thumbnail plus label — the tile's actual bounds.
-    func tileSize(in cell: CGSize) -> CGSize {
-        OverlayLayout.tileSize(aspect: aspectRatio, native: layoutFrame.size, in: cell)
+    func tileSize(with metrics: TileMetrics) -> CGSize {
+        OverlayLayout.tileSize(thumbnail: thumbnailSize(with: metrics), metrics: metrics)
     }
 }
 

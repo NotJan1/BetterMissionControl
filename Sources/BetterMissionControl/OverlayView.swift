@@ -81,15 +81,13 @@ struct OverlayView: View {
     /// R4: a free canvas rather than a grid — every tile sits at its own
     /// position and can be dragged anywhere inside the overlay.
     private func canvas(in size: CGSize) -> some View {
-        let cell = model.cellSize(in: size)
+        let metrics = model.metrics
 
         return ZStack(alignment: .topLeading) {
             ForEach(model.windows) { window in
-                // Framed to the tile's own size, not the cell: a cell can be
-                // far taller than the window's proportions, and framing to it
-                // both stretched the tile and gave it a hit area that spilled
-                // over its neighbours.
-                let tileSize = window.tileSize(in: cell)
+                // Framed to the tile's own size, so its hit area matches what's
+                // drawn instead of spilling over its neighbours.
+                let tileSize = window.tileSize(with: metrics)
                 let revealed = model.isRevealed
                 // Mission Control's signature move: each tile begins life at
                 // its window's real position and size, then flies into the
@@ -104,7 +102,7 @@ struct OverlayView: View {
                 // only the one whose position changed compares unequal, so the
                 // rest are skipped entirely. It needs the concrete tile view,
                 // so the gesture is attached out here rather than inside.
-                tile(for: window, cell: cell)
+                tile(for: window, metrics: metrics)
                     .equatable()
                     .frame(width: tileSize.width, height: tileSize.height)
                     .scaleEffect(scale)
@@ -125,15 +123,15 @@ struct OverlayView: View {
         )
     }
 
-    private func tile(for window: ManagedWindow, cell: CGSize) -> WindowTileView {
+    private func tile(for window: ManagedWindow, metrics: TileMetrics) -> WindowTileView {
         let isDragging = model.draggingID == window.id
         return WindowTileView(
             window: window,
             isSelected: model.selectedID == window.id,
             isHovering: model.hoveredID == window.id,
             isDragging: isDragging,
-            thumbnailSize: window.thumbnailSize(in: cell),
-            iconSize: window.iconSize(in: cell),
+            thumbnailSize: window.thumbnailSize(with: metrics),
+            iconSize: metrics.iconSize,
             onHover: { inside in
                 // Ignored mid-drag: the pointer sweeps across other tiles on
                 // the way, and each hover change invalidates the whole canvas.

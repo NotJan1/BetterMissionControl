@@ -14,6 +14,19 @@ struct LayoutEntry: Codable {
     var stackOrder: Double?
 }
 
+/// What's written to disk.
+private struct SavedLayout: Codable {
+    /// Layouts written before tiles were drawn to scale were a bare array of
+    /// entries. Those are deliberately not read: their positions were arranged
+    /// around tiles that were all one size, and at true relative sizes the same
+    /// centres run into each other.
+    var version = 2
+    /// The tile scale the layout was arranged at, so reopening reproduces the
+    /// same tile sizes and not just the same centres.
+    var scale: Double?
+    var entries: [LayoutEntry]
+}
+
 /// Remembers where the user put each tile (R4).
 ///
 /// Stored as JSON in Application Support — small, inspectable, and easy to
@@ -22,6 +35,7 @@ struct LayoutEntry: Codable {
 final class LayoutStore {
     private let fileURL: URL
     private var entries: [LayoutEntry]
+    private(set) var scale: CGFloat?
 
     init() {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
@@ -30,14 +44,21 @@ final class LayoutStore {
         fileURL = base.appendingPathComponent("layout.json")
 
         if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode([LayoutEntry].self, from: data) {
-            entries = decoded
+           let decoded = try? JSONDecoder().decode(SavedLayout.self, from: data) {
+            entries = decoded.entries
+            scale = decoded.scale.map { CGFloat($0) }
         } else {
             entries = []
+            scale = nil
         }
     }
 
     var isEmpty: Bool { entries.isEmpty }
+
+    /// Whether any saved placement exists for this window.
+    func contains(_ key: LayoutKey) -> Bool {
+        entries.contains { $0.key == key }
+    }
 
     /// Saved placement for a window, if one was stored.
     ///
@@ -53,18 +74,21 @@ final class LayoutStore {
         return nil
     }
 
-    func save(_ windows: [ManagedWindow], stackOrder: [CGWindowID: Double]) {
+    func save(_ windows: [ManagedWindow], stackOrder: [CGWindowID: Double], scale: CGFloat) {
         entries = windows.compactMap { window in
             window.normalizedCenter.map {
                 LayoutEntry(key: window.layoutKey, center: $0, stackOrder: stackOrder[window.id])
             }
         }
-        guard let data = try? JSONEncoder().encode(entries) else { return }
+        self.scale = scale
+        let layout = SavedLayout(scale: Double(scale), entries: entries)
+        guard let data = try? JSONEncoder().encode(layout) else { return }
         try? data.write(to: fileURL, options: .atomic)
     }
 
     func reset() {
         entries = []
+        scale = nil
         try? FileManager.default.removeItem(at: fileURL)
     }
 }

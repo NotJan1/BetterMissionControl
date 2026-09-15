@@ -40,6 +40,15 @@ final class OverviewModel {
     /// Mission Control does.
     private(set) var isRevealed = false
 
+    /// Tile sizing for this session, fixed once the first window list arrives.
+    ///
+    /// Recomputing it as windows came and went would resize every tile each
+    /// time one opened or closed — and tiles the user had placed by hand would
+    /// grow into one another.
+    private(set) var tileMetrics: TileMetrics?
+
+    var metrics: TileMetrics { tileMetrics ?? .fallback }
+
     /// How often the overlay re-reads the window list and re-captures
     /// thumbnails while open. Fast enough to feel live (R10), slow enough not
     /// to hammer ScreenCaptureKit.
@@ -63,6 +72,7 @@ final class OverviewModel {
         state = .loading
         hasLoadedOnce = false
         isRevealed = false
+        tileMetrics = nil
         windows = []
         desktopPicture = nil
         actionMessage = nil
@@ -137,10 +147,10 @@ final class OverviewModel {
         guard !Task.isCancelled else { return }
 
         sourceWindows = snapshot.sourceWindows
-        reconcile(with: snapshot.windows)
-        resolvePositions()
-
         let isFirstLoad = !hasLoadedOnce
+        reconcile(with: snapshot.windows)
+        resolvePositions(arrangingAll: isFirstLoad)
+
         if isFirstLoad {
             hasLoadedOnce = true
             // The backdrop is cheap (~35ms) and needs to be there before the
@@ -194,12 +204,24 @@ final class OverviewModel {
     }
 
     /// Gives every tile a centre: the one the user saved if there is one (R4),
-    /// otherwise a slot in the automatic app-grouped arrangement (R3).
-    private func resolvePositions() {
+    /// otherwise somewhere clear of the tiles already placed.
+    ///
+    /// - Parameter arrangingAll: true when the whole overview is being laid
+    ///   out afresh, so unsaved tiles aim for their slot in the automatic
+    ///   app-grouped arrangement (R3). A window that turns up later aims for
+    ///   where it really sits on screen instead, since the arrangement has
+    ///   long since been rearranged around it.
+    private func resolvePositions(arrangingAll: Bool) {
         guard overlaySize.width > 0, overlaySize.height > 0 else { return }
-        let automatic = OverlayLayout.automaticCenters(count: windows.count, in: overlaySize)
+        if tileMetrics == nil {
+            tileMetrics = sessionMetrics()
+        }
+        let metrics = self.metrics
         var consumed: Set<Int> = []
 
+        // Saved positions go first, so tiles placed automatically work around
+        // the user's arrangement rather than the other way round.
+        var unplaced: [Int] = []
         for index in windows.indices where windows[index].normalizedCenter == nil {
             let id = windows[index].id
             if let saved = layoutStore.entry(for: windows[index].layoutKey, consumed: &consumed) {
@@ -208,20 +230,59 @@ final class OverviewModel {
                     stackOrder[id] = order
                     stackCounter = max(stackCounter, order)
                 }
-            } else if automatic.indices.contains(index) {
-                windows[index].normalizedCenter = automatic[index]
+            } else {
+                unplaced.append(index)
             }
         }
+        guard !unplaced.isEmpty else { return }
+
+        let size = overlaySize
+        let automatic = arrangingAll
+            ? OverlayLayout.automaticCenters(for: windows, metrics: metrics, in: size)
+            : []
+        var occupied = windows.compactMap { window in
+            window.normalizedCenter.map { _ in tileFrame(of: window, in: size) }
+        }
+
+        for index in unplaced {
+            let tile = windows[index].tileSize(with: metrics)
+            let preferred = automatic.indices.contains(index)
+                ? CGPoint(x: automatic[index].x * size.width, y: automatic[index].y * size.height)
+                : sourceCenter(for: windows[index])
+            // With nothing in the way this is exactly the preferred spot, so a
+            // fresh overview comes out as the plain automatic arrangement.
+            let center = OverlayLayout.openCenter(
+                for: tile, near: preferred, avoiding: occupied, in: size
+            )
+            windows[index].normalizedCenter = CGPoint(x: center.x / size.width, y: center.y / size.height)
+            occupied.append(tileFrame(of: windows[index], in: size))
+        }
+    }
+
+    /// The scale tiles are drawn at this session: the largest that fits every
+    /// window, unless the saved layout was arranged smaller.
+    ///
+    /// Reusing a saved layout's scale reproduces that arrangement exactly.
+    /// Growing past it would push hand-placed tiles into one another, whereas
+    /// shrinking — to make room for more windows than it was arranged with —
+    /// only ever pulls them apart.
+    private func sessionMetrics() -> TileMetrics {
+        let fitted = OverlayLayout.metrics(for: windows, in: overlaySize)
+        guard let saved = layoutStore.scale,
+              saved < fitted.scale,
+              windows.contains(where: { layoutStore.contains($0.layoutKey) })
+        else { return fitted }
+        return OverlayLayout.metrics(scale: saved, for: windows)
     }
 
     private func captureThumbnails() async {
         // Capture each window for the size its own tile is drawn at, so
         // thumbnails stay sharp when few windows make tiles large, and cost
         // less when many windows make them small.
-        let cell = cellSize(in: overlaySize)
+        let metrics = self.metrics
         let targets = windows.compactMap { window in
             sourceWindows[window.id].map {
-                (id: window.id, source: $0, drawnSize: window.thumbnailSize(in: cell))
+                (id: window.id, source: $0, drawnSize: window.thumbnailSize(with: metrics))
             }
         }
         guard !targets.isEmpty else { return }
@@ -279,15 +340,21 @@ final class OverviewModel {
 
     // MARK: - Geometry
 
-    /// The notional grid cell each tile is fitted into. Tiles are sized to
-    /// their own proportions within it, not to the cell itself.
-    func cellSize(in size: CGSize) -> CGSize {
-        OverlayLayout.cellSize(count: max(windows.count, 1), in: size)
-    }
-
     func center(for window: ManagedWindow, in size: CGSize) -> CGPoint {
         let normalized = window.normalizedCenter ?? CGPoint(x: 0.5, y: 0.5)
         return CGPoint(x: normalized.x * size.width, y: normalized.y * size.height)
+    }
+
+    /// A tile's bounds in overlay points.
+    func tileFrame(of window: ManagedWindow, in size: CGSize) -> CGRect {
+        let tile = window.tileSize(with: metrics)
+        let center = center(for: window, in: size)
+        return CGRect(
+            x: center.x - tile.width / 2,
+            y: center.y - tile.height / 2,
+            width: tile.width,
+            height: tile.height
+        )
     }
 
     /// Where the window actually is on screen, in overlay coordinates — the
@@ -351,7 +418,7 @@ final class OverviewModel {
         )
         windows[index].normalizedCenter = OverlayLayout.clampCenter(
             proposed,
-            tile: windows[index].tileSize(in: cellSize(in: size)),
+            tile: windows[index].tileSize(with: metrics),
             in: size
         )
     }
@@ -360,17 +427,18 @@ final class OverviewModel {
         guard dragStart != nil else { return }
         dragStart = nil
         draggingID = nil
-        layoutStore.save(windows, stackOrder: stackOrder)
+        layoutStore.save(windows, stackOrder: stackOrder, scale: metrics.scale)
     }
 
     func resetLayout() {
         layoutStore.reset()
         stackOrder.removeAll()
         stackCounter = 0
+        tileMetrics = nil
         for index in windows.indices {
             windows[index].normalizedCenter = nil
         }
-        resolvePositions()
+        resolvePositions(arrangingAll: true)
     }
 
     // MARK: - Selection
@@ -519,20 +587,9 @@ final class OverviewModel {
     /// Topmost tile under a point, for hit-testing clicks the SwiftUI view
     /// doesn't handle itself — a middle click, for instance.
     func window(at point: CGPoint, in size: CGSize) -> ManagedWindow? {
-        let cell = cellSize(in: size)
-        return windows
+        windows
             .sorted { zIndex(for: $0) > zIndex(for: $1) }
-            .first { window in
-                let tile = window.tileSize(in: cell)
-                let center = center(for: window, in: size)
-                let frame = CGRect(
-                    x: center.x - tile.width / 2,
-                    y: center.y - tile.height / 2,
-                    width: tile.width,
-                    height: tile.height
-                )
-                return frame.contains(point)
-            }
+            .first { tileFrame(of: $0, in: size).contains(point) }
     }
 
     private func reportFailure(action: String, window: ManagedWindow) {
