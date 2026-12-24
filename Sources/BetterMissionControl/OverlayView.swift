@@ -16,6 +16,8 @@ struct OverlayView: View {
                 // visible behind them as they start moving.
                 background
                     .opacity(model.isRevealed ? 1 : 0)
+                    // Eases in when there was no earlier picture to start from.
+                    .animation(.easeOut(duration: 0.25), value: model.desktopPicture == nil)
                 // R9: a click that isn't on a tile dismisses with no action.
                 Color.clear
                     .contentShape(Rectangle())

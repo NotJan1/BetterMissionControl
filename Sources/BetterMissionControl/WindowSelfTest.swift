@@ -68,10 +68,22 @@ enum WindowSelfTest {
             finish()
         }
 
+        // The quick list puts the tiles up; if the full one then disagreed,
+        // they'd move or change just after opening.
+        let quick = WindowEnumerator.quickWindows() ?? []
+        let full = (try? await WindowEnumerator.snapshot())?.windows ?? []
+        check(!quick.isEmpty && quick == full && quick.map(\.layoutKey) == full.map(\.layoutKey)
+              && quick.map(\.frame) == full.map(\.frame), "both window lists agree")
+
+        check(await wait(5, until: { model.windows.allSatisfy { $0.thumbnail != nil } }), "every tile gets a picture")
+
         // Dismissed mid-drag, the next session has to load.
         model.beginDrag(model.windows[0])
         overlay.hide()
         overlay.show()
+        // No waiting on captures: the tiles are there when show() returns.
+        check(model.state == .ready && model.windows.count == 4, "tiles are up immediately")
+        check(model.windows.contains { $0.thumbnail != nil }, "with last time's pictures")
         check(await wait(5, until: { model.state == .ready && model.windows.count == 4 }),
               "reopens after being dismissed mid-drag")
 

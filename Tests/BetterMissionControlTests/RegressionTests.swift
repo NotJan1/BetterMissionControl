@@ -332,3 +332,21 @@ struct MessageTests {
         #expect(OverlayLayout.bottomClearance >= 46)
     }
 }
+
+@Suite("Captures that never answer")
+struct CaptureTimeoutTests {
+    @Test func aStalledCallIsAbandoned() async {
+        await #expect(throws: CaptureTimeout.Expired.self) {
+            // Ignores cancellation, as the real one does.
+            try await CaptureTimeout.run(after: .milliseconds(50)) {
+                await withCheckedContinuation { (done: CheckedContinuation<Void, Never>) in
+                    DispatchQueue.global().asyncAfter(deadline: .now() + 1) { done.resume() }
+                }
+            }
+        }
+    }
+
+    @Test func aPromptOneIsReturned() async throws {
+        #expect(try await CaptureTimeout.run { 7 } == 7)
+    }
+}

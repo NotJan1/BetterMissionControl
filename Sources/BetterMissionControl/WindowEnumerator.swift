@@ -37,12 +37,10 @@ enum WindowEnumerator {
     static func snapshot() async throws -> WindowSnapshot {
         // `onScreenWindowsOnly: true` is what excludes minimized windows, which
         // is exactly the behaviour R2 asks for.
-        let content = try await SCShareableContent.excludingDesktopWindows(
-            false,
-            onScreenWindowsOnly: true
-        )
+        let content = try await CaptureTimeout.run {
+            try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+        }
 
-        let ownPID = ProcessInfo.processInfo.processIdentifier
         var result = WindowSnapshot()
         result.display = displayUnderCursor(from: content.displays)
         result.foregroundWindows = content.windows.filter { $0.windowLayer >= 0 }
@@ -50,37 +48,63 @@ enum WindowEnumerator {
         var windows: [ManagedWindow] = []
         for scWindow in content.windows {
             guard scWindow.isOnScreen,
-                  scWindow.windowLayer == 0,
-                  scWindow.frame.width >= minimumSize.width,
-                  scWindow.frame.height >= minimumSize.height,
                   let owner = scWindow.owningApplication,
-                  owner.processID != ownPID,
-                  restrictedToPID == nil || owner.processID == restrictedToPID,
-                  !excludedBundleIDs.contains(owner.bundleIdentifier)
+                  let window = managedWindow(
+                      id: scWindow.windowID, pid: owner.processID, appName: owner.applicationName,
+                      title: scWindow.title ?? "", frame: scWindow.frame, layer: scWindow.windowLayer
+                  )
             else { continue }
-
-            // Only apps with a Dock presence own windows a user would expect to
-            // see here; this filters out background agents cleanly.
-            let runningApp = NSRunningApplication(processIdentifier: owner.processID)
-            guard runningApp?.activationPolicy == .regular else { continue }
-
-            windows.append(
-                ManagedWindow(
-                    id: scWindow.windowID,
-                    pid: owner.processID,
-                    appName: owner.applicationName,
-                    bundleID: owner.bundleIdentifier,
-                    title: scWindow.title ?? "",
-                    frame: scWindow.frame,
-                    layoutFrame: scWindow.frame,
-                    thumbnail: nil
-                )
-            )
+            windows.append(window)
             result.sourceWindows[scWindow.windowID] = scWindow
         }
 
         result.windows = autoArranged(windows)
         return result
+    }
+
+    /// The same list, straight from the window server.
+    ///
+    /// Returns in a millisecond or so where ScreenCaptureKit takes 40 at best
+    /// and far longer when its service has gone idle — which, since the
+    /// overview is summoned out of nowhere, is the usual case. It can't supply
+    /// thumbnails, but it's all that's needed to put the tiles on screen.
+    static func quickWindows() -> [ManagedWindow]? {
+        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID)
+            as? [[String: Any]] else { return nil }
+        return autoArranged(list.compactMap { info in
+            guard let id = info[kCGWindowNumber as String] as? CGWindowID,
+                  let pid = info[kCGWindowOwnerPID as String] as? pid_t,
+                  let layer = info[kCGWindowLayer as String] as? Int,
+                  let bounds = info[kCGWindowBounds as String] as? NSDictionary,
+                  let frame = CGRect(dictionaryRepresentation: bounds)
+            else { return nil }
+            return managedWindow(
+                id: id, pid: pid, appName: info[kCGWindowOwnerName as String] as? String ?? "",
+                title: info[kCGWindowName as String] as? String ?? "", frame: frame, layer: layer
+            )
+        })
+    }
+
+    /// Decides what counts as a window worth showing. Both lists go through
+    /// here: if they disagreed, tiles would come or go just after opening.
+    private static func managedWindow(
+        id: CGWindowID, pid: pid_t, appName: String, title: String, frame: CGRect, layer: Int
+    ) -> ManagedWindow? {
+        guard layer == 0,
+              frame.width >= minimumSize.width,
+              frame.height >= minimumSize.height,
+              pid != ProcessInfo.processInfo.processIdentifier,
+              restrictedToPID == nil || pid == restrictedToPID,
+              // Only apps with a Dock presence own windows a user would expect
+              // to see here; this filters out background agents cleanly.
+              let app = NSRunningApplication(processIdentifier: pid),
+              app.activationPolicy == .regular,
+              !excludedBundleIDs.contains(app.bundleIdentifier ?? "")
+        else { return nil }
+        return ManagedWindow(
+            id: id, pid: pid, appName: appName, bundleID: app.bundleIdentifier,
+            title: title, frame: frame, layoutFrame: frame, thumbnail: nil
+        )
     }
 
     /// Whether one window is on screen right now. Much cheaper than a snapshot,

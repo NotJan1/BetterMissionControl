@@ -380,6 +380,32 @@ enum SelfTest {
 
         // What does the once-a-second refresh actually cost? Anything
         // expensive here lands as a stutter mid-drag.
+        if mode == "latency" {
+            // How long from the hotkey to tiles on screen? The first opening
+            // is the cold one, and the one people notice.
+            DockVisibility.isEnabled = false
+            let controller = OverlayController()
+            let model = controller.debugModel
+            for attempt in 1 ... 3 {
+                let start = ContinuousClock.now
+                controller.show()
+                let returned = ContinuousClock.now
+                while !(model.state == .ready && model.isRevealed), ContinuousClock.now - start < .seconds(5) {
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+                let revealed = ContinuousClock.now
+                while model.windows.contains(where: { $0.thumbnail == nil }), ContinuousClock.now - start < .seconds(5) {
+                    try? await Task.sleep(for: .milliseconds(2))
+                }
+                let milliseconds = { (from: ContinuousClock.Instant) in Int((from - start) / .milliseconds(1)) }
+                log("opening \(attempt): show() returned \(milliseconds(returned)) ms, tiles moving \(milliseconds(revealed)) ms, thumbnails in \(milliseconds(.now)) ms (\(model.windows.count) windows)")
+                try? await Task.sleep(for: .milliseconds(500))
+                controller.hide()
+                try? await Task.sleep(for: .milliseconds(700))
+            }
+            exit(0)
+        }
+
         if mode == "perf" {
             func time(_ label: String, _ work: () async -> Void) async {
                 let start = Date()

@@ -59,6 +59,12 @@ final class OverviewModel {
     private var terminationObserver: NSObjectProtocol?
     private let layoutStore: LayoutStore
     private var hasLoadedOnce = false
+    /// What the windows looked like when the overview was last open, so tiles
+    /// have a picture from the first frame.
+    private var lastThumbnails: [CGWindowID: CGImage] = [:]
+    /// The part of the desktop `desktopPicture` was taken of.
+    private var desktopPicturePlace: CGRect?
+    private var needsDesktopPicture = false
     /// Set when this session draws tiles much larger than the saved layout did.
     private var hasOutgrownSavedLayout = false
     /// How far below the best-fitting scale a saved one may be, as a fraction,
@@ -97,7 +103,12 @@ final class OverviewModel {
         isRevealed = false
         tileMetrics = nil
         windows = []
-        desktopPicture = nil
+        // The wallpaper rarely changes, so last time's stands in until a fresh
+        // one has been captured — unless this is a different display.
+        let place = CGRect(origin: overlayOrigin, size: overlaySize)
+        if place != desktopPicturePlace { desktopPicture = nil }
+        desktopPicturePlace = place
+        needsDesktopPicture = true
         actionMessage = nil
 
         let missing = PermissionsManager.missing
@@ -110,12 +121,34 @@ final class OverviewModel {
         }
 
         observeAppTermination()
+        showKnownWindows()
         refreshTask = Task { [weak self] in
             await self?.runRefreshLoop()
         }
     }
 
+    /// Puts the tiles up at once, before anything has been captured.
+    ///
+    /// Waiting for ScreenCaptureKit's window list and then the backdrop left a
+    /// spinner on screen for a third of a second when it was warm, and up to
+    /// several when it wasn't. Neither is needed to draw the tiles.
+    private func showKnownWindows() {
+        guard var known = WindowEnumerator.quickWindows() else { return }
+        for index in known.indices { known[index].thumbnail = lastThumbnails[known[index].id] }
+        lastThumbnails = [:]
+        ingest(known)
+        state = windows.isEmpty ? .empty : .ready
+        scheduleReveal()
+    }
+
     func stop() {
+        // Kept only in memory, and replaced within a moment of reopening.
+        if !windows.isEmpty {
+            lastThumbnails = Dictionary(
+                windows.compactMap { window in window.thumbnail.map { (window.id, $0) } },
+                uniquingKeysWith: { first, _ in first }
+            )
+        }
         clearInteraction()
         refreshTask?.cancel()
         refreshTask = nil
@@ -193,27 +226,15 @@ final class OverviewModel {
 
         needsAccessibility = !PermissionsManager.isGranted(.accessibility)
         sourceWindows = snapshot.sourceWindows
-        let isFirstLoad = ingest(snapshot.windows)
-
-        if isFirstLoad {
-            // The backdrop is cheap (~35ms) and needs to be there before the
-            // reveal; thumbnails are not, and are left to land afterwards.
-            await captureDesktopPicture(from: snapshot)
-            // Closed, and possibly reopened, while that was in flight: this
-            // session's results must not land in the next one.
-            guard !Task.isCancelled else { return }
-        }
-
+        ingest(snapshot.windows)
         state = windows.isEmpty ? .empty : .ready
+        // Normally long since done; this covers the quick list being refused.
+        scheduleReveal()
 
-        // Tiles are shown as soon as their geometry is known rather than after
-        // every thumbnail is captured — waiting on ~220ms of captures before
-        // the overview even appears makes the hotkey feel unresponsive.
-        if isFirstLoad {
-            scheduleReveal()
-        }
-
-        await captureThumbnails()
+        // Side by side, so neither waits for the other.
+        async let thumbnails: Void = captureThumbnails()
+        if needsDesktopPicture { await captureDesktopPicture(from: snapshot) }
+        await thumbnails
     }
 
     /// Takes in a window list: merge, place, and keep the selection valid.
@@ -440,6 +461,10 @@ final class OverviewModel {
             display: display,
             excluding: snapshot.foregroundWindows
         ) else { return }
+        // Closed, and possibly reopened, while that was in flight: this
+        // session's results must not land in the next one.
+        guard !Task.isCancelled else { return }
+        needsDesktopPicture = false
         // Blurred once here rather than by a `.blur` modifier in the view,
         // which would re-run a full-screen gaussian on every redraw.
         desktopPicture = ThumbnailCapturer.blurred(captured, radius: 9) ?? captured

@@ -1,6 +1,7 @@
 import CoreGraphics
 import CoreImage
 import ScreenCaptureKit
+import os
 
 enum ThumbnailCapturer {
     /// Absolute ceiling on a capture's longest side, in pixels, so a very
@@ -34,10 +35,9 @@ enum ThumbnailCapturer {
         configuration.scalesToFit = true
         configuration.ignoreShadowsSingleWindow = true
 
-        return try? await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: configuration
-        )
+        return try? await CaptureTimeout.run {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        }
     }
 
     /// Pixel dimensions to capture a window at so it is pixel-for-pixel sharp
@@ -85,9 +85,11 @@ enum ThumbnailCapturer {
             kCIInputRadiusKey: radius
         ]), let output = filter.outputImage else { return nil }
 
-        return CIContext(options: [.useSoftwareRenderer: false])
-            .createCGImage(output, from: source.extent)
+        return blurContext.createCGImage(output, from: source.extent)
     }
+
+    /// Kept, because setting one up costs more than the blur itself.
+    private static let blurContext = CIContext(options: [.useSoftwareRenderer: false])
 
     /// Captures the desktop picture alone, by filtering out every window at or
     /// above the normal layer.
@@ -102,9 +104,43 @@ enum ThumbnailCapturer {
         configuration.height = display.height
         configuration.showsCursor = false
 
-        return try? await SCScreenshotManager.captureImage(
-            contentFilter: filter,
-            configuration: configuration
-        )
+        return try? await CaptureTimeout.run {
+            try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: configuration)
+        }
+    }
+}
+
+/// Gives up on a ScreenCaptureKit call that never answers.
+///
+/// Seen for real: now and then a call simply doesn't return. The refresh loop
+/// awaits each one, so a single stall froze the overview for the rest of the
+/// session. Cancelling doesn't help, hence walking away from the call instead.
+enum CaptureTimeout {
+    struct Expired: Error {}
+
+    static func run<T>(
+        after limit: Duration = .seconds(2),
+        _ work: @escaping () async throws -> T
+    ) async throws -> T {
+        let pending = OSAllocatedUnfairLock<CheckedContinuation<T, Error>?>(uncheckedState: nil)
+        // Whichever finishes first takes the continuation; the other finds nil.
+        let finish: (Result<T, Error>) -> Void = { result in
+            let waiting = pending.withLockUnchecked { state in
+                defer { state = nil }
+                return state
+            }
+            waiting?.resume(with: result)
+        }
+        return try await withCheckedThrowingContinuation { continuation in
+            pending.withLockUnchecked { $0 = continuation }
+            let timer = Task.detached {
+                try await Task.sleep(for: limit)
+                finish(.failure(Expired()))
+            }
+            Task.detached {
+                do { finish(.success(try await work())) } catch { finish(.failure(error)) }
+                timer.cancel()
+            }
+        }
     }
 }
