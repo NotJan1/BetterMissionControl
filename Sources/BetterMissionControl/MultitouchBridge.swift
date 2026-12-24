@@ -92,6 +92,9 @@ enum MultitouchBridge {
     /// Why the last `start()` failed, so Settings can say so rather than
     /// leaving a toggle that silently does nothing.
     private(set) nonisolated(unsafe) static var lastError: String?
+    /// Whether trying again later could help: a trackpad may yet be connected,
+    /// but a framework that has changed stays changed.
+    private(set) nonisolated(unsafe) static var failureMayPass = false
     /// How many devices the framework reported, for diagnostics.
     private(set) nonisolated(unsafe) static var deviceCount = 0
 
@@ -100,6 +103,7 @@ enum MultitouchBridge {
     static func start(callback: MTContactCallback) -> Bool {
         guard !isRunning else { return true }
         lastError = nil
+        failureMayPass = false
 
         let path = "/System/Library/PrivateFrameworks/MultitouchSupport.framework/MultitouchSupport"
         guard let handle = dlopen(path, RTLD_LAZY) else {
@@ -128,6 +132,7 @@ enum MultitouchBridge {
 
         guard let list = createList()?.takeRetainedValue() else {
             lastError = "MTDeviceCreateList returned nothing"
+            failureMayPass = true
             return false
         }
 
@@ -139,6 +144,7 @@ enum MultitouchBridge {
         deviceCount = count
         guard count > 0 else {
             lastError = "No multitouch trackpad reported by the system"
+            failureMayPass = true
             return false
         }
 
@@ -153,6 +159,7 @@ enum MultitouchBridge {
 
         guard !devices.isEmpty else {
             lastError = "Multitouch devices could not be opened"
+            failureMayPass = true
             return false
         }
         return true

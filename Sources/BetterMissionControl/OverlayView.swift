@@ -26,6 +26,10 @@ struct OverlayView: View {
                     appleMissionControlButton
                 }
 
+                if model.needsAccessibility, model.state == .ready {
+                    accessibilityNotice
+                }
+
                 if let message = model.actionMessage {
                     banner(message)
                         .transition(.opacity)
@@ -207,6 +211,28 @@ struct OverlayView: View {
         .padding(.top, 56)
     }
 
+    /// Without Accessibility the tiles look entirely normal, so say up front
+    /// that the controls won't work instead of waiting for one to fail.
+    private var accessibilityNotice: some View {
+        VStack {
+            HStack(spacing: 12) {
+                Image(systemName: Permission.accessibility.symbolName)
+                Text("Accessibility is off, so windows can\u{2019}t be closed or minimized from here.")
+                Button("Open Settings") {
+                    PermissionsManager.openSettings(for: .accessibility)
+                    onDismiss()
+                }
+            }
+            .font(.system(size: 13, weight: .medium))
+            .foregroundStyle(.white)
+            .padding(.horizontal, 18)
+            .padding(.vertical, 11)
+            .background(.black.opacity(0.72), in: Capsule())
+            .padding(.top, 56)
+            Spacer()
+        }
+    }
+
     private func banner(_ text: String) -> some View {
         VStack {
             Spacer()
@@ -220,7 +246,9 @@ struct OverlayView: View {
             .padding(.horizontal, 18)
             .padding(.vertical, 11)
             .background(.black.opacity(0.72), in: Capsule())
-            .padding(.bottom, 46)
+            // The Dock draws over the overlay, so clear it: at a fixed 46pt the
+            // message was hidden underneath.
+            .padding(.bottom, OverlayLayout.bottomClearance)
         }
         .allowsHitTesting(false)
     }

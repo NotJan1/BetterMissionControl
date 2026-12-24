@@ -154,6 +154,12 @@ enum OverlayLayout {
         return area
     }
 
+    /// Room to leave at the bottom of the screen for the Dock, when it's there.
+    static var bottomClearance: CGFloat {
+        let dock = dockFootprint()
+        return dock.edge == "bottom" ? dock.depth + 20 : 46
+    }
+
     /// Which edge the Dock is on and how far it reaches in. Measured here, a
     /// 66pt icon size takes 92pt of screen, hence icon size + 26.
     private static func dockFootprint() -> (edge: String, depth: CGFloat) {
@@ -267,6 +273,16 @@ enum OverlayLayout {
             }
         }
         return best
+    }
+
+    /// Whether enough of a tile is covered to matter. Tiles that merely brush
+    /// past each other are fine where they are.
+    static func isCrowded(_ tile: CGRect, by others: [CGRect]) -> Bool {
+        let limit = tile.width * tile.height * 0.05
+        return others.contains { other in
+            let shared = tile.intersection(other)
+            return !shared.isNull && shared.width * shared.height > limit
+        }
     }
 
     /// The span a centre can move within while its tile stays inside

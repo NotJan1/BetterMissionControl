@@ -1,6 +1,7 @@
 import AppKit
 import Carbon.HIToolbox
 import CoreGraphics
+import os
 
 /// Takes the F3 / Mission Control key for this app.
 ///
@@ -35,8 +36,6 @@ final class MissionControlKeyTap {
             return false
         }
 
-        keyHandler = { onPress() }
-
         let mask: CGEventMask =
             (1 << CGEventType.keyDown.rawValue) | (1 << CGEventType.keyUp.rawValue)
 
@@ -51,16 +50,15 @@ final class MissionControlKeyTap {
             eventsOfInterest: mask,
             callback: missionControlKeyCallback,
             userInfo: nil
-        ) else {
+        ), let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0) else {
             lastError = "Couldn't place a keyboard tap — check Accessibility permission"
-            keyHandler = nil
             return false
         }
 
-        tapPort = tap
-        let source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0)
-        runLoopSource = source
-        CFRunLoopAddSource(CFRunLoopGetCurrent(), source, .commonModes)
+        tapState.withLockUnchecked {
+            $0 = TapState(port: tap, filter: MissionControlKeyFilter(), onPress: onPress)
+        }
+        thread = TapThread(source: source)
         CGEvent.tapEnable(tap: tap, enable: true)
         isRunning = true
         return true
@@ -68,17 +66,91 @@ final class MissionControlKeyTap {
 
     func stop() {
         guard isRunning else { return }
-        if let tapPort {
-            CGEvent.tapEnable(tap: tapPort, enable: false)
-            CFMachPortInvalidate(tapPort)
+        let port = tapState.withLockUnchecked { state in
+            defer { state = TapState() }
+            return state.port
         }
-        if let runLoopSource {
-            CFRunLoopRemoveSource(CFRunLoopGetCurrent(), runLoopSource, .commonModes)
+        if let port {
+            CGEvent.tapEnable(tap: port, enable: false)
+            CFMachPortInvalidate(port)
         }
-        tapPort = nil
-        runLoopSource = nil
-        keyHandler = nil
+        thread?.stop()
+        thread = nil
         isRunning = false
+    }
+
+    private var thread: TapThread?
+}
+
+/// Runs the tap away from the main thread.
+///
+/// Every keystroke on the Mac waits for this tap's answer. On the main thread
+/// that meant typing in *any* app stalled whenever this one was busy — waiting
+/// on an unresponsive app's windows, or on the Dock.
+private final class TapThread: @unchecked Sendable {
+    private var runLoop: CFRunLoop?
+
+    init(source: CFRunLoopSource) {
+        let ready = DispatchSemaphore(value: 0)
+        let thread = Thread { [self] in
+            runLoop = CFRunLoopGetCurrent()
+            CFRunLoopAddSource(runLoop, source, .commonModes)
+            ready.signal()
+            CFRunLoopRun()
+        }
+        thread.name = "Mission Control key tap"
+        thread.qualityOfService = .userInteractive
+        thread.start()
+        ready.wait()
+    }
+
+    func stop() {
+        guard let runLoop else { return }
+        CFRunLoopStop(runLoop)
+    }
+}
+
+// MARK: - Deciding what to do with a keystroke
+
+/// Tells F3 on its own from everything else. Separate from the tap so it can be
+/// checked without pressing keys.
+struct MissionControlKeyFilter {
+    enum Verdict: Equatable {
+        case passThrough
+        case swallow
+        case swallowAndOpen
+    }
+
+    /// Virtual key codes the F3 key produces.
+    ///
+    /// 160 is what it emits in its normal media-key role, measured with the
+    /// `keys` probe. 99 (`kVK_F3`) is what the same key sends when "use F1, F2,
+    /// etc. as standard function keys" is switched on, so accepting both means
+    /// the feature works whichever way that setting is left.
+    private static let keyCodes: Set<Int64> = [160, Int64(kVK_F3)]
+
+    /// True between a press that was taken and its release.
+    private var isHeld = false
+
+    mutating func verdict(isDown: Bool, keyCode: Int64, isRepeat: Bool, flags: CGEventFlags) -> Verdict {
+        guard Self.keyCodes.contains(keyCode) else { return .passThrough }
+
+        guard isDown else {
+            // The release goes the way the press did, so nothing downstream
+            // sees a stray half of a keystroke.
+            defer { isHeld = false }
+            return isHeld ? .swallow : .passThrough
+        }
+        // Holding the key down is still one press.
+        if isRepeat { return isHeld ? .swallow : .passThrough }
+
+        // ⌃F3, ⌘F3 and the like are other shortcuts, and not ours to take.
+        // Fn doesn't count: it's how F3 is typed on some keyboards.
+        let modifiers: CGEventFlags = [.maskCommand, .maskControl, .maskAlternate, .maskShift]
+        guard flags.isDisjoint(with: modifiers) else { return .passThrough }
+
+        isHeld = true
+        return .swallowAndOpen
     }
 }
 
@@ -87,17 +159,14 @@ final class MissionControlKeyTap {
 // At file scope because the tap callback is a C function pointer and can't
 // capture context.
 
-/// Virtual key codes the F3 key produces.
-///
-/// 160 is what it emits in its normal media-key role, measured with the `keys`
-/// probe. 99 (`kVK_F3`) is what the same key sends when "use F1, F2, etc. as
-/// standard function keys" is switched on, so accepting both means the feature
-/// works whichever way that setting is left.
-private let missionControlKeyCodes: Set<Int64> = [160, Int64(kVK_F3)]
+/// Shared between the main thread and the tap's own, hence the lock.
+private struct TapState: @unchecked Sendable {
+    var port: CFMachPort?
+    var filter = MissionControlKeyFilter()
+    var onPress: (() -> Void)?
+}
 
-private nonisolated(unsafe) var tapPort: CFMachPort?
-private nonisolated(unsafe) var runLoopSource: CFRunLoopSource?
-private nonisolated(unsafe) var keyHandler: (() -> Void)?
+private let tapState = OSAllocatedUnfairLock(uncheckedState: TapState())
 
 private func missionControlKeyCallback(
     proxy: CGEventTapProxy,
@@ -108,19 +177,27 @@ private func missionControlKeyCallback(
     // macOS switches a tap off if it ever blocks for too long. Turning it back
     // on keeps the key working rather than silently dying after a hiccup.
     if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
-        if let tapPort { CGEvent.tapEnable(tap: tapPort, enable: true) }
+        let port = tapState.withLockUnchecked { $0.port }
+        if let port { CGEvent.tapEnable(tap: port, enable: true) }
         return Unmanaged.passUnretained(event)
     }
 
-    let code = event.getIntegerValueField(.keyboardEventKeycode)
-    guard missionControlKeyCodes.contains(code) else {
-        return Unmanaged.passUnretained(event)
+    let (verdict, onPress) = tapState.withLockUnchecked { state in
+        (state.filter.verdict(
+            isDown: type == .keyDown,
+            keyCode: event.getIntegerValueField(.keyboardEventKeycode),
+            isRepeat: event.getIntegerValueField(.keyboardEventAutorepeat) != 0,
+            flags: event.flags
+        ), state.onPress)
     }
 
-    // Only act on the press; the release is swallowed too so nothing
-    // downstream sees a stray half of a keystroke.
-    if type == .keyDown, let keyHandler {
-        DispatchQueue.main.async(execute: keyHandler)
+    switch verdict {
+    case .passThrough:
+        return Unmanaged.passUnretained(event)
+    case .swallow:
+        return nil
+    case .swallowAndOpen:
+        if let onPress { DispatchQueue.main.async(execute: onPress) }
+        return nil
     }
-    return nil
 }

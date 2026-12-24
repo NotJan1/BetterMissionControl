@@ -24,6 +24,7 @@ final class TrackpadGestureMonitor {
     private var onSwipeDown: (() -> Void)?
 
     var lastError: String? { MultitouchBridge.lastError }
+    var failureMayPass: Bool { MultitouchBridge.failureMayPass }
 
     @discardableResult
     func start(

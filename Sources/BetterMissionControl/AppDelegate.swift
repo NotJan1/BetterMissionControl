@@ -157,10 +157,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func showSettings() {
+        // Reached from the menu bar with the overview up, the window would open
+        // underneath it.
+        overlay.hide(returningFocus: false)
         settings?.show()
     }
 
     @objc private func showWelcome() {
+        overlay.hide(returningFocus: false)
         welcome.show(hotKeyDisplay: hotKeyManager?.displayString ?? "")
     }
 

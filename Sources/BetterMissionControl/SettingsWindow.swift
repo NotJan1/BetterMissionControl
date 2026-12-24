@@ -5,9 +5,9 @@ import SwiftUI
 
 /// R12: the Settings window, opened with ⌘,.
 @MainActor
-final class SettingsWindowController {
+final class SettingsWindowController: NSObject, NSWindowDelegate {
     private var window: NSWindow?
-    private let model: SettingsModel
+    let model: SettingsModel
 
     init(
         hotKeyManager: HotKeyManager,
@@ -17,12 +17,23 @@ final class SettingsWindowController {
         onGestureDown: @escaping () -> Void
     ) {
         model = SettingsModel(hotKeyManager: hotKeyManager, onHotKeyChanged: onHotKeyChanged)
+        super.init()
         model.onGesture = onGesture
         model.onGestureUp = onGestureUp
         model.onGestureDown = onGestureDown
         // Restore both toggles' effects across launches.
-        model.applyTrackpadGesture()
-        model.applyMissionControlKey()
+        model.restoreInputRoutes()
+    }
+
+    // The red button and clicking away both end recording. The recorder takes
+    // every keystroke the app receives, so left running it swallowed the
+    // overview's keys and made the next one pressed the new hotkey.
+    func windowWillClose(_ notification: Notification) {
+        model.cancelRecording()
+    }
+
+    func windowDidResignKey(_ notification: Notification) {
+        model.cancelRecording()
     }
 
     func show() {
@@ -41,6 +52,7 @@ final class SettingsWindowController {
         window.title = "Better Mission Control Settings"
         window.titlebarAppearsTransparent = true
         window.isReleasedWhenClosed = false
+        window.delegate = self
         window.contentView = NSHostingView(
             rootView: SettingsView(model: model, onDone: { [weak self] in self?.close() })
         )
@@ -74,44 +86,58 @@ final class SettingsModel {
         static let missionControlKey = "MissionControlKeyEnabled"
     }
 
+    /// What starting an input route led to.
+    enum StartResult {
+        case started
+        /// Didn't work now, but might later.
+        case unavailable(String)
+        /// Won't work until something changes; trying again is pointless.
+        case broken(String)
+    }
+
     /// Off by default — it swallows a system key, so it's opted into.
     var missionControlKeyEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: DefaultsKey.missionControlKey) }
+        get { defaults.bool(forKey: DefaultsKey.missionControlKey) }
         set {
-            UserDefaults.standard.set(newValue, forKey: DefaultsKey.missionControlKey)
-            applyMissionControlKey()
+            defaults.set(newValue, forKey: DefaultsKey.missionControlKey)
+            applyMissionControlKey(switchingOffOnFailure: true)
         }
     }
 
     private(set) var f3Status: String?
     private(set) var f3StatusIsWarning = false
 
-    func applyMissionControlKey() {
+    /// - Parameter switchingOffOnFailure: true when the user has just flipped
+    ///   the switch, so it springs back and says why. At launch a failure says
+    ///   nothing about what the user wants, and the choice is kept.
+    /// - Returns: false when it's worth trying again later.
+    @discardableResult
+    func applyMissionControlKey(switchingOffOnFailure: Bool) -> Bool {
         guard missionControlKeyEnabled else {
             MissionControlKeyTap.shared.stop()
             f3Status = nil
-            return
+            return true
         }
-        let started = MissionControlKeyTap.shared.start { [weak self] in
-            self?.onGesture?()
-        }
-        if started {
+        switch startMissionControlKey() {
+        case .started:
             f3Status = "F3 now opens this instead of Mission Control."
             f3StatusIsWarning = false
-        } else {
-            f3Status = MissionControlKeyTap.shared.lastError ?? "Couldn't take over the F3 key."
+            return true
+        case .unavailable(let reason), .broken(let reason):
+            f3Status = reason
             f3StatusIsWarning = true
-            UserDefaults.standard.set(false, forKey: DefaultsKey.missionControlKey)
+            if switchingOffOnFailure { defaults.set(false, forKey: DefaultsKey.missionControlKey) }
+            return switchingOffOnFailure
         }
     }
 
     /// Off by default: it's the one feature built on a private framework, so
     /// it's something you opt into rather than inherit.
     var trackpadGestureEnabled: Bool {
-        get { UserDefaults.standard.bool(forKey: DefaultsKey.trackpadGesture) }
+        get { defaults.bool(forKey: DefaultsKey.trackpadGesture) }
         set {
-            UserDefaults.standard.set(newValue, forKey: DefaultsKey.trackpadGesture)
-            applyTrackpadGesture()
+            defaults.set(newValue, forKey: DefaultsKey.trackpadGesture)
+            applyTrackpadGesture(switchingOffOnFailure: true)
         }
     }
 
@@ -119,26 +145,80 @@ final class SettingsModel {
     private(set) var trackpadStatusIsWarning = false
 
     /// Starts or stops the recogniser to match the toggle, reporting failure
-    /// rather than leaving a switch that silently does nothing.
-    func applyTrackpadGesture() {
+    /// rather than leaving a switch that silently does nothing. Parameter and
+    /// result as for `applyMissionControlKey`, except that a framework macOS
+    /// has changed switches it off whenever it's found.
+    @discardableResult
+    func applyTrackpadGesture(switchingOffOnFailure: Bool) -> Bool {
         guard trackpadGestureEnabled else {
             TrackpadGestureMonitor.shared.stop()
             trackpadStatus = nil
-            return
+            return true
         }
-        let started = TrackpadGestureMonitor.shared.start(
-            onSwipeUp: { [weak self] in self?.onGestureUp?() },
-            onSwipeDown: { [weak self] in self?.onGestureDown?() }
-        )
-        if started {
+        let reason: String
+        let givingUp: Bool
+        switch startTrackpadGesture() {
+        case .started:
             trackpadStatus = "Swipe up to open, down to close."
             trackpadStatusIsWarning = false
-        } else {
-            trackpadStatus = TrackpadGestureMonitor.shared.lastError
-                ?? "Couldn't read the trackpad on this version of macOS."
-            trackpadStatusIsWarning = true
-            UserDefaults.standard.set(false, forKey: DefaultsKey.trackpadGesture)
+            return true
+        case .unavailable(let why): (reason, givingUp) = (why, switchingOffOnFailure)
+        case .broken(let why): (reason, givingUp) = (why, true)
         }
+        trackpadStatus = reason
+        trackpadStatusIsWarning = true
+        if givingUp { defaults.set(false, forKey: DefaultsKey.trackpadGesture) }
+        return givingUp
+    }
+
+    /// Brings back whatever was switched on last time, and keeps trying if it
+    /// isn't possible yet.
+    ///
+    /// Just after launch macOS can briefly report Accessibility as not granted,
+    /// and a Bluetooth trackpad may connect much later. Either used to turn the
+    /// setting off for good.
+    func restoreInputRoutes() {
+        guard !tryInputRoutes() else { return }
+        retryTask?.cancel()
+        retryTask = Task { [weak self] in
+            var attempts = 0
+            while !Task.isCancelled {
+                // Quickly at first, for the launch hiccup; then just now and again.
+                try? await Task.sleep(for: attempts < 10 ? .seconds(1) : .seconds(30))
+                attempts += 1
+                guard let self, !Task.isCancelled else { return }
+                if self.tryInputRoutes() { return }
+            }
+        }
+    }
+
+    /// Returns true once there's nothing left to retry.
+    private func tryInputRoutes() -> Bool {
+        let key = applyMissionControlKey(switchingOffOnFailure: false)
+        let trackpad = applyTrackpadGesture(switchingOffOnFailure: false)
+        return key && trackpad
+    }
+
+    private var retryTask: Task<Void, Never>?
+    private let defaults: UserDefaults
+
+    // Replaceable, so failures can be tested without a Mac that has them.
+    @ObservationIgnored
+    lazy var startMissionControlKey: () -> StartResult = { [weak self] in
+        MissionControlKeyTap.shared.start { self?.onGesture?() }
+            ? .started
+            : .unavailable(MissionControlKeyTap.shared.lastError ?? "Couldn't take over the F3 key.")
+    }
+
+    @ObservationIgnored
+    lazy var startTrackpadGesture: () -> StartResult = { [weak self] in
+        let monitor = TrackpadGestureMonitor.shared
+        if monitor.start(
+            onSwipeUp: { self?.onGestureUp?() },
+            onSwipeDown: { self?.onGestureDown?() }
+        ) { return .started }
+        let reason = monitor.lastError ?? "Couldn't read the trackpad on this version of macOS."
+        return monitor.failureMayPass ? .unavailable(reason) : .broken(reason)
     }
 
     /// Set by the app delegate — what recognised input should do.
@@ -146,7 +226,12 @@ final class SettingsModel {
     var onGestureUp: (() -> Void)?
     var onGestureDown: (() -> Void)?
 
-    init(hotKeyManager: HotKeyManager, onHotKeyChanged: @escaping () -> Void) {
+    init(
+        hotKeyManager: HotKeyManager,
+        defaults: UserDefaults = .standard,
+        onHotKeyChanged: @escaping () -> Void
+    ) {
+        self.defaults = defaults
         self.hotKeyManager = hotKeyManager
         self.onHotKeyChanged = onHotKeyChanged
         refreshConflictNotice()

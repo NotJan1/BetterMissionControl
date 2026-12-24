@@ -24,6 +24,10 @@ enum SelfTest {
         let mode = env["BMC_SELFTEST"] ?? "list"
         let targetApp = env["BMC_SELFTEST_APP"]
 
+        // Real windows of its own, so none of the user's are touched.
+        if mode == "windows" { await WindowSelfTest.run() }
+        if mode == WindowSelfTest.helperMode { await WindowSelfTest.runHelper() }
+
         log("accessibility=\(AXIsProcessTrusted()) screenRecording=\(CGPreflightScreenCaptureAccess())")
 
         guard let snapshot = try? await WindowEnumerator.snapshot() else {
@@ -875,10 +879,11 @@ enum SelfTest {
             log("before: \(known.count) tiles, worst overlap \(worstOverlap(model, in: size))")
 
             let folder = env["BMC_SELFTEST_FOLDER"] ?? "/System/Library"
-            NSWorkspace.shared.open(URL(fileURLWithPath: folder))
-            // Finder took focus, so put the overview back in front.
-            try? await Task.sleep(for: .milliseconds(400))
-            NSApp.activate(ignoringOtherApps: true)
+            // Without activating Finder: the overview dismisses itself when
+            // another app takes focus.
+            let quietly = NSWorkspace.OpenConfiguration()
+            quietly.activates = false
+            _ = try? await NSWorkspace.shared.open(URL(fileURLWithPath: folder), configuration: quietly)
 
             var arrived: ManagedWindow?
             for _ in 0 ..< 16 {

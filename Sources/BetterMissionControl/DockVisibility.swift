@@ -22,6 +22,10 @@ import Foundation
 enum DockVisibility {
     private static let restorePendingKey = "DockAutohideRestorePending"
 
+    /// Off in self-tests that have nothing to do with the Dock, so they don't
+    /// change a system setting or prompt for permission to.
+    static var isEnabled = true
+
     private(set) static var lastError: String?
 
     /// True when auto-hide is currently on, i.e. the Dock hides itself.
@@ -31,7 +35,7 @@ enum DockVisibility {
 
     /// Shows the Dock, remembering that it needs putting back.
     static func show() {
-        guard autohideIsOn else { return }
+        guard isEnabled, autohideIsOn else { return }
         UserDefaults.standard.set(true, forKey: restorePendingKey)
         setAutohide(false)
     }

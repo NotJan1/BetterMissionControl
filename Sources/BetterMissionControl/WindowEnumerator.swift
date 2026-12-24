@@ -30,6 +30,10 @@ enum WindowEnumerator {
         "com.apple.screencaptureui"
     ]
 
+    /// When set, only this process's windows are listed. Lets a self-test act
+    /// on windows it made without the user's own being within reach.
+    nonisolated(unsafe) static var restrictedToPID: pid_t?
+
     static func snapshot() async throws -> WindowSnapshot {
         // `onScreenWindowsOnly: true` is what excludes minimized windows, which
         // is exactly the behaviour R2 asks for.
@@ -51,6 +55,7 @@ enum WindowEnumerator {
                   scWindow.frame.height >= minimumSize.height,
                   let owner = scWindow.owningApplication,
                   owner.processID != ownPID,
+                  restrictedToPID == nil || owner.processID == restrictedToPID,
                   !excludedBundleIDs.contains(owner.bundleIdentifier)
             else { continue }
 
@@ -76,6 +81,13 @@ enum WindowEnumerator {
 
         result.windows = autoArranged(windows)
         return result
+    }
+
+    /// Whether one window is on screen right now. Much cheaper than a snapshot,
+    /// so it can be asked several times a second.
+    static func isOnScreen(_ id: CGWindowID) -> Bool {
+        let info = CGWindowListCopyWindowInfo([.optionIncludingWindow], id) as? [[String: Any]]
+        return info?.first?[kCGWindowIsOnscreen as String] as? Bool ?? false
     }
 
     /// R3's automatic layout: windows clustered by owning app, with app groups

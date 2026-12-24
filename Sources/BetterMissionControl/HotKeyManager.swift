@@ -24,14 +24,20 @@ final class HotKeyManager {
     private var handlerRef: EventHandlerRef?
     private let onPress: () -> Void
 
-    init(onPress: @escaping () -> Void) {
-        self.onPress = onPress
+    private let defaults: UserDefaults
 
-        let defaults = UserDefaults.standard
+    init(defaults: UserDefaults = .standard, onPress: @escaping () -> Void) {
+        self.onPress = onPress
+        self.defaults = defaults
+
         let storedKey = defaults.object(forKey: DefaultsKey.keyCode) as? Int
         let storedModifiers = defaults.object(forKey: DefaultsKey.modifiers) as? Int
-        if let storedKey, let storedModifiers, storedModifiers != 0 {
-            combo = HotKeyCombo(keyCode: UInt32(storedKey), carbonModifiers: UInt32(storedModifiers))
+        // Judged by the same rule the recorder uses. Insisting on a modifier
+        // here threw away a bare function key at every launch.
+        if let keyCode = storedKey.flatMap({ UInt32(exactly: $0) }),
+           let modifiers = storedModifiers.flatMap({ UInt32(exactly: $0) }) {
+            let stored = HotKeyCombo(keyCode: keyCode, carbonModifiers: modifiers)
+            combo = stored.isUsable ? stored : .fallback
         } else {
             combo = .fallback
         }
@@ -61,15 +67,14 @@ final class HotKeyManager {
             return false
         }
 
-        let defaults = UserDefaults.standard
         defaults.set(Int(newCombo.keyCode), forKey: DefaultsKey.keyCode)
         defaults.set(Int(newCombo.carbonModifiers), forKey: DefaultsKey.modifiers)
         return true
     }
 
     func resetToDefault() {
-        UserDefaults.standard.removeObject(forKey: DefaultsKey.keyCode)
-        UserDefaults.standard.removeObject(forKey: DefaultsKey.modifiers)
+        defaults.removeObject(forKey: DefaultsKey.keyCode)
+        defaults.removeObject(forKey: DefaultsKey.modifiers)
         combo = .fallback
         _ = register()
     }

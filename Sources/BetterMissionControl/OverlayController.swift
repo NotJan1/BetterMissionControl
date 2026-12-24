@@ -5,12 +5,17 @@ import SwiftUI
 /// Owns the overlay panel and translates key presses into model actions.
 @MainActor
 final class OverlayController {
-    private let model = OverviewModel()
+    private let model: OverviewModel
     private var panel: OverlayPanel?
     private var keyMonitor: Any?
+    private var resignObserver: NSObjectProtocol?
     private var hotKeyDisplay: String = ""
     /// Set by the app delegate so ⌘, works from inside the overlay too.
     var onOpenSettings: (() -> Void)?
+
+    init(model: OverviewModel? = nil) {
+        self.model = model ?? OverviewModel()
+    }
 
     var isVisible: Bool { panel?.isVisible ?? false }
 
@@ -62,6 +67,7 @@ final class OverlayController {
         )
         model.start()
         installKeyMonitor()
+        dismissWhenFocusLeaves(panel)
 
         // Deliberately last in the sequence, and only once the tiles have
         // finished flying into place.
@@ -73,10 +79,12 @@ final class OverlayController {
         // tiles out of, so they started from stale positions. Held until the
         // reveal is done, the reflow happens behind an overlay that's already
         // drawn.
-        Task { @MainActor [weak self] in
+        Task { @MainActor [weak self, weak panel] in
             try? await Task.sleep(for: .milliseconds(620))
             // Dismissed in the meantime — leave the Dock alone.
-            guard let self, self.isVisible else { return }
+            // Compared by panel, not visibility: closed and reopened quickly,
+            // this would otherwise fire partway through the next reveal.
+            guard let self, let panel, self.panel === panel else { return }
             DockVisibility.show()
         }
 
@@ -100,12 +108,36 @@ final class OverlayController {
         guard let panel else { return }
         DockVisibility.restore()
         removeKeyMonitor()
+        if let resignObserver {
+            NotificationCenter.default.removeObserver(resignObserver)
+            self.resignObserver = nil
+        }
         model.stop()
         panel.orderOut(nil)
         panel.contentView = nil
         self.panel = nil
         if returningFocus {
             NSApp.hide(nil)
+        }
+    }
+
+    /// Steps aside when another app takes focus — a Dock icon clicked, ⌘Tab, an
+    /// app raising its own "Save changes?" prompt.
+    ///
+    /// The overlay used to stay put, covering the app that had just come
+    /// forward, and with keystrokes going elsewhere Esc couldn't dismiss it.
+    private func dismissWhenFocusLeaves(_ panel: OverlayPanel) {
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification, object: nil, queue: .main
+        ) { [weak self, weak panel] _ in
+            // Looked at again a moment later, so focus that merely flickers
+            // away and back doesn't count.
+            Task { @MainActor in
+                try? await Task.sleep(for: .milliseconds(60))
+                guard let self, let panel, self.panel === panel, !NSApp.isActive else { return }
+                // The app that took focus should keep it.
+                self.hide(returningFocus: false)
+            }
         }
     }
 
@@ -184,6 +216,9 @@ final class OverlayController {
                 return true
             }
             guard let window = model.selectedWindow else { return false }
+            // One press, one window. Each action moves the selection on, so
+            // honouring key repeat let a held ⌘W or ⌘Q run through several.
+            if event.isARepeat { return true }
             switch event.charactersIgnoringModifiers?.lowercased() {
             case "w": model.close(window); return true       // R6
             case "m": model.minimize(window); return true    // R6
@@ -197,7 +232,7 @@ final class OverlayController {
             hide()
             return true
         case kVK_Return, kVK_ANSI_KeypadEnter:               // R6
-            guard let window = model.selectedWindow else { return true }
+            guard !event.isARepeat, let window = model.selectedWindow else { return true }
             activateAndDismiss(window)
             return true
         case kVK_LeftArrow:

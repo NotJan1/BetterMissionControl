@@ -57,18 +57,41 @@ final class OverviewModel {
     private var sourceWindows: [CGWindowID: SCWindow] = [:]
     private var refreshTask: Task<Void, Never>?
     private var terminationObserver: NSObjectProtocol?
-    private let layoutStore = LayoutStore()
+    private let layoutStore: LayoutStore
     private var hasLoadedOnce = false
+    /// Set when this session draws tiles much larger than the saved layout did.
+    private var hasOutgrownSavedLayout = false
+    /// How far below the best-fitting scale a saved one may be, as a fraction,
+    /// and still be reused.
+    private static let smallestReusableScale: CGFloat = 0.6
     private var dragStart: (id: CGWindowID, center: CGPoint)?
     /// Stacking order for overlapping tiles. Now that tiles can be placed
     /// freely they can overlap, so the one touched most recently belongs on
     /// top — array order would otherwise decide it arbitrarily.
     private var stackOrder: [CGWindowID: Double] = [:]
     private var stackCounter: Double = 0
+    /// Tiles taken down on purpose, and until when a snapshot still listing
+    /// them should be disbelieved. A snapshot can predate the action, and a
+    /// minimizing window stays on screen for the length of its animation —
+    /// either would bring the tile straight back, in a new place.
+    private var departed: [CGWindowID: Date] = [:]
+    /// Windows and apps asked to go away that haven't yet. Their tiles stay
+    /// until they really do.
+    private var closing: Set<CGWindowID> = []
+    private var quitting: Set<pid_t> = []
+    private var departureTasks: [Task<Void, Never>] = []
+    /// Shown as a standing notice: without Accessibility the overview draws
+    /// normally but none of its controls can work.
+    private(set) var needsAccessibility = false
+
+    init(layoutStore: LayoutStore? = nil) {
+        self.layoutStore = layoutStore ?? LayoutStore()
+    }
 
     // MARK: - Lifecycle
 
     func start() {
+        clearInteraction()
         state = .loading
         hasLoadedOnce = false
         isRevealed = false
@@ -78,6 +101,7 @@ final class OverviewModel {
         actionMessage = nil
 
         let missing = PermissionsManager.missing
+        needsAccessibility = missing.contains(.accessibility)
         if missing.contains(.screenRecording) {
             // Without Screen Recording there is nothing to enumerate, so stop
             // here and explain rather than showing an empty grid.
@@ -92,6 +116,7 @@ final class OverviewModel {
     }
 
     func stop() {
+        clearInteraction()
         refreshTask?.cancel()
         refreshTask = nil
         messageTask?.cancel()
@@ -100,6 +125,23 @@ final class OverviewModel {
             NSWorkspace.shared.notificationCenter.removeObserver(terminationObserver)
             self.terminationObserver = nil
         }
+    }
+
+    /// Forgets anything half-finished.
+    ///
+    /// Dismissing the overview mid-drag tears the tile down before its gesture
+    /// can end, so `endDrag` never runs. Left set, `draggingID` told the next
+    /// session's refresh loop a drag was still going, and it never loaded —
+    /// the overview sat on its spinner until the app was relaunched.
+    private func clearInteraction() {
+        dragStart = nil
+        draggingID = nil
+        hoveredID = nil
+        departureTasks.forEach { $0.cancel() }
+        departureTasks.removeAll()
+        closing.removeAll()
+        quitting.removeAll()
+        departed.removeAll()
     }
 
     /// R10: an app quitting elsewhere should update the overlay immediately,
@@ -141,25 +183,28 @@ final class OverviewModel {
     private func refresh() async {
         refreshCount += 1
         guard let snapshot = try? await WindowEnumerator.snapshot() else {
-            if !hasLoadedOnce { state = .missingPermissions(PermissionsManager.missing) }
+            // Only a permissions problem if one is really missing; otherwise
+            // it's a hiccup the next cycle will get past.
+            let missing = PermissionsManager.missing
+            if !hasLoadedOnce, !missing.isEmpty { state = .missingPermissions(missing) }
             return
         }
         guard !Task.isCancelled else { return }
 
+        needsAccessibility = !PermissionsManager.isGranted(.accessibility)
         sourceWindows = snapshot.sourceWindows
-        let isFirstLoad = !hasLoadedOnce
-        reconcile(with: snapshot.windows)
-        resolvePositions(arrangingAll: isFirstLoad)
+        let isFirstLoad = ingest(snapshot.windows)
 
         if isFirstLoad {
-            hasLoadedOnce = true
             // The backdrop is cheap (~35ms) and needs to be there before the
             // reveal; thumbnails are not, and are left to land afterwards.
             await captureDesktopPicture(from: snapshot)
+            // Closed, and possibly reopened, while that was in flight: this
+            // session's results must not land in the next one.
+            guard !Task.isCancelled else { return }
         }
 
         state = windows.isEmpty ? .empty : .ready
-        ensureValidSelection()
 
         // Tiles are shown as soon as their geometry is known rather than after
         // every thumbnail is captured — waiting on ~220ms of captures before
@@ -171,11 +216,27 @@ final class OverviewModel {
         await captureThumbnails()
     }
 
+    /// Takes in a window list: merge, place, and keep the selection valid.
+    /// Returns true for the first list of a session.
+    @discardableResult
+    func ingest(_ fresh: [ManagedWindow]) -> Bool {
+        let isFirstLoad = !hasLoadedOnce
+        let selectionCenter = selectedWindow?.normalizedCenter
+        reconcile(with: fresh)
+        resolvePositions(arrangingAll: isFirstLoad)
+        hasLoadedOnce = true
+        ensureValidSelection(near: selectionCenter)
+        return isFirstLoad
+    }
+
     /// Merges a fresh snapshot into the current list, keeping each tile's
     /// placement: known windows hold their position, vanished ones drop out,
     /// and genuinely new ones arrive without a position for `resolvePositions`
     /// to fill in.
-    private func reconcile(with fresh: [ManagedWindow]) {
+    private func reconcile(with snapshot: [ManagedWindow]) {
+        let now = Date()
+        departed = departed.filter { $0.value > now }
+        let fresh = snapshot.filter { departed[$0.id] == nil }
         let freshByID = Dictionary(uniqueKeysWithValues: fresh.map { ($0.id, $0) })
 
         if !hasLoadedOnce {
@@ -201,6 +262,11 @@ final class OverviewModel {
         let knownIDs = Set(updated.map(\.id))
         updated.append(contentsOf: fresh.filter { !knownIDs.contains($0.id) })
         windows = updated
+        // A dragged tile whose window vanished takes its gesture with it.
+        if let draggingID, !windows.contains(where: { $0.id == draggingID }) {
+            dragStart = nil
+            self.draggingID = nil
+        }
     }
 
     /// Gives every tile a centre: the one the user saved if there is one (R4),
@@ -217,26 +283,57 @@ final class OverviewModel {
             tileMetrics = sessionMetrics()
         }
         let metrics = self.metrics
+        let size = overlaySize
+
+        // Saved slots belonging to tiles already on screen are spoken for.
+        // Without this, a second window sharing a title was handed the same
+        // slot and landed exactly on top of the first.
         var consumed: Set<Int> = []
+        for window in windows where window.normalizedCenter != nil {
+            _ = layoutStore.entry(for: window.layoutKey, consumed: &consumed)
+        }
 
         // Saved positions go first, so tiles placed automatically work around
         // the user's arrangement rather than the other way round.
         var unplaced: [Int] = []
+        var displaced: [Int] = []
         for index in windows.indices where windows[index].normalizedCenter == nil {
             let id = windows[index].id
-            if let saved = layoutStore.entry(for: windows[index].layoutKey, consumed: &consumed) {
-                windows[index].normalizedCenter = saved.center
-                if let order = saved.stackOrder {
-                    stackOrder[id] = order
-                    stackCounter = max(stackCounter, order)
-                }
-            } else {
+            guard let saved = layoutStore.entry(for: windows[index].layoutKey, consumed: &consumed) else {
                 unplaced.append(index)
+                continue
             }
+            if let order = saved.stackOrder {
+                stackOrder[id] = order
+                stackCounter = max(stackCounter, order)
+            }
+            // Tiles may be bigger now than when this was saved.
+            windows[index].normalizedCenter = OverlayLayout.clampCenter(
+                saved.center, tile: windows[index].tileSize(with: metrics), in: size
+            )
+            // Tiles arranged together go back exactly, overlaps included —
+            // the user put them that way. A position remembered from some
+            // other arrangement never took these neighbours into account.
+            if !arrangingAll || hasOutgrownSavedLayout || saved.isFromEarlierArrangement {
+                displaced.append(index)
+            }
+        }
+
+        for index in displaced {
+            let frame = tileFrame(of: windows[index], in: size)
+            // Those still waiting their turn don't count as in the way.
+            let waiting = Set(displaced.drop { $0 != index })
+            let others = windows.indices
+                .filter { !waiting.contains($0) && windows[$0].normalizedCenter != nil }
+                .map { tileFrame(of: windows[$0], in: size) }
+            guard OverlayLayout.isCrowded(frame, by: others) else { continue }
+            let center = OverlayLayout.openCenter(
+                for: frame.size, near: CGPoint(x: frame.midX, y: frame.midY), avoiding: others, in: size
+            )
+            windows[index].normalizedCenter = CGPoint(x: center.x / size.width, y: center.y / size.height)
         }
         guard !unplaced.isEmpty else { return }
 
-        let size = overlaySize
         let automatic = arrangingAll
             ? OverlayLayout.automaticCenters(for: windows, metrics: metrics, in: size)
             : []
@@ -266,12 +363,22 @@ final class OverviewModel {
     /// Growing past it would push hand-placed tiles into one another, whereas
     /// shrinking — to make room for more windows than it was arranged with —
     /// only ever pulls them apart.
+    ///
+    /// That only holds while the two are comparable. Holding on to a scale from
+    /// a far more crowded overview left a couple of windows drawn as stamps —
+    /// permanently, since each drag saved the small scale again. Past that
+    /// point tiles grow back, and any that now collide are nudged apart.
     private func sessionMetrics() -> TileMetrics {
+        hasOutgrownSavedLayout = false
         let fitted = OverlayLayout.metrics(for: windows, in: overlaySize)
         guard let saved = layoutStore.scale,
               saved < fitted.scale,
               windows.contains(where: { layoutStore.contains($0.layoutKey) })
         else { return fitted }
+        if saved < fitted.scale * Self.smallestReusableScale {
+            hasOutgrownSavedLayout = true
+            return fitted
+        }
         return OverlayLayout.metrics(scale: saved, for: windows)
     }
 
@@ -443,7 +550,11 @@ final class OverviewModel {
 
     // MARK: - Selection
 
-    private func ensureValidSelection() {
+    /// - Parameter origin: where the previous selection was, so that when its
+    ///   window goes away the highlight moves to the tile beside it. Jumping
+    ///   back to the first tile meant a second ⌘W hit a window across the
+    ///   screen from the one being looked at.
+    private func ensureValidSelection(near origin: CGPoint? = nil) {
         guard !windows.isEmpty else {
             selectedID = nil
             return
@@ -451,7 +562,17 @@ final class OverviewModel {
         if let selectedID, windows.contains(where: { $0.id == selectedID }) { return }
         // Edge case: the selected window went away. Land on a real tile rather
         // than pointing at nothing.
-        selectedID = readingOrder().first?.id
+        selectedID = (origin.flatMap(closest) ?? readingOrder().first)?.id
+    }
+
+    private func closest(to origin: CGPoint) -> ManagedWindow? {
+        func distance(_ window: ManagedWindow) -> CGFloat {
+            guard let center = window.normalizedCenter else { return .greatestFiniteMagnitude }
+            // Normalised units are stretched by the screen's shape; undo that
+            // so "closest" means closest to the eye.
+            return hypot((center.x - origin.x) * overlaySize.width, (center.y - origin.y) * overlaySize.height)
+        }
+        return windows.min { distance($0) < distance($1) }
     }
 
     var selectedWindow: ManagedWindow? {
@@ -536,52 +657,99 @@ final class OverviewModel {
         WindowActions.activate(window)
     }
 
-    /// Tiles are only dropped when the action actually succeeded.
+    /// Tiles are only dropped once the window is really gone.
     ///
-    /// Removing optimistically looked fine while everything worked, but on
-    /// failure the window was still open, so the next poll re-added it — and
-    /// since unknown windows are appended, the tile appeared to jump to the
-    /// end of the grid instead of reporting that nothing had happened.
+    /// Pressing a close button succeeds even when the app answers with "Save
+    /// changes?", so success alone proves nothing. Dropping the tile then hid
+    /// the window whose prompt was waiting behind the overview, until the next
+    /// refresh put it back somewhere else.
     func close(_ window: ManagedWindow) {
-        guard WindowActions.close(window) else {
-            reportFailure(action: "close", window: window)
-            return
-        }
-        remove(id: window.id)
+        guard !closing.contains(window.id), !quitting.contains(window.pid) else { return }
+        guard succeeded(WindowActions.close(window), .close, window) else { return }
+        closing.insert(window.id)
+        awaitDeparture(
+            isGone: { !WindowEnumerator.isOnScreen(window.id) },
+            limit: .milliseconds(1500),
+            then: { model in
+                model.closing.remove(window.id)
+                model.remove(id: window.id)
+            },
+            otherwise: { model in
+                model.closing.remove(window.id)
+                model.flash("\(window.appName) hasn\u{2019}t closed that window \u{2014} it may be asking about unsaved work")
+            }
+        )
     }
 
     func minimize(_ window: ManagedWindow) {
-        guard WindowActions.minimize(window) else {
-            reportFailure(action: "minimize", window: window)
-            return
-        }
+        guard succeeded(WindowActions.minimize(window), .minimize, window) else { return }
         remove(id: window.id)
     }
 
     func quitApp(of window: ManagedWindow) {
+        guard !quitting.contains(window.pid) else { return }
         guard WindowActions.quitApp(window) else {
-            reportFailure(action: "quit", window: window)
+            reportFailure(.quit, window)
             return
         }
-        removeWindows(ofPID: window.pid)
+        awaitQuit(of: window)
     }
 
     /// The green button. The tile stays — the window is still open, just a
     /// different size — and the next refresh picks up its new shape.
     func zoom(_ window: ManagedWindow) {
-        guard WindowActions.zoom(window) else {
-            reportFailure(action: "zoom", window: window)
-            return
-        }
+        _ = succeeded(WindowActions.zoom(window), .zoom, window)
     }
 
     func forceQuitApp(of window: ManagedWindow) {
         guard WindowActions.forceQuitApp(window) else {
-            reportFailure(action: "force quit", window: window)
+            reportFailure(.forceQuit, window)
             return
         }
         flash("Force quit \(window.appName)")
-        removeWindows(ofPID: window.pid)
+        awaitQuit(of: window)
+    }
+
+    /// Leaves the tiles up until the app has exited. An app with unsaved work
+    /// accepts the request and then asks, which is not the same as quitting.
+    private func awaitQuit(of window: ManagedWindow) {
+        let pid = window.pid
+        quitting.insert(pid)
+        awaitDeparture(
+            isGone: { NSRunningApplication(processIdentifier: pid)?.isTerminated ?? true },
+            limit: .milliseconds(2500),
+            then: { model in
+                model.quitting.remove(pid)
+                model.removeWindows(ofPID: pid)
+            },
+            otherwise: { model in
+                model.quitting.remove(pid)
+                model.flash("\(window.appName) hasn\u{2019}t quit \u{2014} it may be asking about unsaved work")
+            }
+        )
+    }
+
+    /// Checks often enough to feel immediate, rather than waiting for the next
+    /// refresh, and gives up when something is evidently holding things up.
+    private func awaitDeparture(
+        isGone: @escaping () -> Bool,
+        limit: Duration,
+        then gone: @escaping (OverviewModel) -> Void,
+        otherwise stuck: @escaping (OverviewModel) -> Void
+    ) {
+        departureTasks.append(Task { [weak self] in
+            let deadline = ContinuousClock.now + limit
+            while ContinuousClock.now < deadline {
+                if isGone() {
+                    if let self { gone(self) }
+                    return
+                }
+                try? await Task.sleep(for: .milliseconds(50))
+                // Dismissed meanwhile; there are no tiles left to update.
+                guard !Task.isCancelled else { return }
+            }
+            if let self { stuck(self) }
+        })
     }
 
     /// Topmost tile under a point, for hit-testing clicks the SwiftUI view
@@ -592,11 +760,52 @@ final class OverviewModel {
             .first { tileFrame(of: $0, in: size).contains(point) }
     }
 
-    private func reportFailure(action: String, window: ManagedWindow) {
-        if !PermissionsManager.isGranted(.accessibility) {
-            flash("Can't \(action) — Accessibility permission not granted")
-        } else {
-            flash("\(window.appName) wouldn't let that window be \(action)d")
+    enum Action: String {
+        case close, minimize, zoom, quit
+        case forceQuit = "force quit"
+
+        var pastTense: String {
+            switch self {
+            case .close: return "closed"
+            case .minimize: return "minimized"
+            case .zoom: return "zoomed"
+            case .quit: return "quit"
+            case .forceQuit: return "force quit"
+            }
+        }
+    }
+
+    private func succeeded(
+        _ outcome: WindowActions.Outcome,
+        _ action: Action,
+        _ window: ManagedWindow
+    ) -> Bool {
+        if outcome != .done { reportFailure(action, window, ambiguous: outcome == .ambiguous) }
+        return outcome == .done
+    }
+
+    private func reportFailure(_ action: Action, _ window: ManagedWindow, ambiguous: Bool = false) {
+        flash(Self.failureMessage(
+            action, appName: window.appName, ambiguous: ambiguous,
+            accessibilityGranted: PermissionsManager.isGranted(.accessibility)
+        ))
+    }
+
+    static func failureMessage(
+        _ action: Action, appName: String, ambiguous: Bool, accessibilityGranted: Bool
+    ) -> String {
+        switch action {
+        case .quit, .forceQuit:
+            // Quitting doesn't go through Accessibility, so never blame it.
+            return "\(appName) couldn\u{2019}t be \(action.pastTense)"
+        case .close, .minimize, .zoom:
+            if !accessibilityGranted {
+                return "Can\u{2019}t \(action.rawValue) \u{2014} Accessibility permission not granted"
+            }
+            if ambiguous {
+                return "\(appName) has identical windows \u{2014} click this one to \(action.rawValue) it there"
+            }
+            return "\(appName) wouldn\u{2019}t let that window be \(action.pastTense)"
         }
     }
 
@@ -610,23 +819,26 @@ final class OverviewModel {
         }
     }
 
-    private func remove(id: CGWindowID) {
-        windows.removeAll { $0.id == id }
-        advanceSelection()
+    func remove(id: CGWindowID) {
+        removeWindows { $0.id == id }
     }
 
     private func removeWindows(ofPID pid: pid_t) {
-        windows.removeAll { $0.pid == pid }
-        advanceSelection()
+        removeWindows { $0.pid == pid }
     }
 
-    private func advanceSelection() {
-        if windows.isEmpty {
-            selectedID = nil
-            state = .empty
-            return
+    private func removeWindows(where matches: (ManagedWindow) -> Bool) {
+        let origin = selectedWindow?.normalizedCenter
+        let leaving = windows.filter(matches).map(\.id)
+        guard !leaving.isEmpty else { return }
+        for id in leaving { departed[id] = Date().addingTimeInterval(2) }
+
+        if let draggingID, leaving.contains(draggingID) {
+            dragStart = nil
+            self.draggingID = nil
         }
-        if let selectedID, windows.contains(where: { $0.id == selectedID }) { return }
-        selectedID = readingOrder().first?.id
+        windows.removeAll(where: matches)
+        if windows.isEmpty { state = .empty }
+        ensureValidSelection(near: origin)
     }
 }

@@ -13,6 +13,13 @@ let package = Package(
             name: "BetterMissionControl",
             path: "Sources/BetterMissionControl",
             swiftSettings: [.swiftLanguageMode(.v5)]
+        ),
+        // Run with `swift test`. Needs full Xcode; building the app doesn't.
+        .testTarget(
+            name: "BetterMissionControlTests",
+            dependencies: ["BetterMissionControl"],
+            path: "Tests/BetterMissionControlTests",
+            swiftSettings: [.swiftLanguageMode(.v5)]
         )
     ]
 )
